@@ -1,0 +1,454 @@
+---
+title: "Phylogeny of SGBs associated with enterolactone production"
+subtitle: "Supplemental Figure 4"
+author: "Ethan Loew"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+```
+
+```{r load packages}
+library("dplyr")
+library("tidyr")
+library("readr")
+library("stringr")
+library("ape")
+library("phytools")
+library("ggtree")
+library("ggplot2")
+library("tidytree")
+library("tibble")
+library("grid")
+```
+
+# Configuration
+
+All tunable parameters live here. Nothing below this chunk should need editing.
+
+```{r config}
+# ---- PATHS -------------------------------------------------------------
+# Inputs resolve under ELAE_DATA_DIR (default ./data); outputs under ./output,
+# matching the other scripts in this repository.
+DATA_DIR  <- Sys.getenv("ELAE_DATA_DIR", unset = "data")
+OUT_DIR   <- "output"
+TABLE_DIR <- file.path(OUT_DIR, "tables")
+FIG_DIR   <- file.path(OUT_DIR, "figures")
+
+# This panel is drawn from the MaAsLin fit produced by 02_maaslin_volcanoes.Rmd,
+# so run that first. all_results.tsv, NOT significant_results.tsv: the latter
+# is pre-filtered on joint OR individual q, so it is a union of two criteria
+# and cannot be made to match the volcano by re-filtering. Read the full table
+# and apply exactly the filters the Figure 5E volcano applies.
+maaslin_res_path <- file.path(OUT_DIR, "maaslin", "SGB_z_score_diff",
+                              "all_results.tsv")
+
+tree_path      <- file.path(DATA_DIR, "mpa_vJan21_CHOCOPhlAnSGB_202103.nwk")
+metaphlan_path <- file.path(DATA_DIR, "20260213_metaphlan.tsv")
+
+# Derived, written by this document.
+mapping_path <- file.path(TABLE_DIR, "metaphlan_to_SGB_mapping.tsv")
+
+# Flip this one constant if the supplemental naming convention changes.
+PANEL_NAME  <- "SupplementalFigure4_phylogeny"
+fig_stem    <- file.path(FIG_DIR,   PANEL_NAME)
+table_stem  <- file.path(TABLE_DIR, PANEL_NAME)
+
+dir.create(TABLE_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(FIG_DIR,   recursive = TRUE, showWarnings = FALSE)
+for (f in c(tree_path, metaphlan_path))
+  if (!file.exists(f)) stop("Input not found: ", f, " (set ELAE_DATA_DIR)")
+if (!file.exists(maaslin_res_path))
+  stop("MaAsLin results not found at ", maaslin_res_path,
+       " - run 02_maaslin_volcanoes.Rmd first.")
+
+# ---- SIGNIFICANCE ------------------------------------------------------
+# These three must match ELAE67-02_maaslin_final.Rmd exactly, or the tree and
+# the Figure 5E volcano will disagree on which taxa are significant.
+Q_THRESHOLD  <- 0.10
+Q_COLUMN     <- "qval_individual"   # volcano: significant = qval_individual < 0.1
+MODEL_FILTER <- "abundance"         # volcano: filter(model == "abundance")
+
+# Species always shown regardless of threshold. Matched on the species field
+# of the mapping file, so no SGB IDs to look up.
+ALWAYS_INCLUDE     <- c("Lactonifactor_longoviformis", "Lacrimispora_celerecrescens")
+ALWAYS_INCLUDE_SGB <- c("7280")    # belt and braces: SGB IDs, if names miss
+
+# Shown as the known-metabolizer reference (distinct shape, no coefficient).
+REFERENCE_SPECIES <- "Lactonifactor_longoviformis"
+REFERENCE_SGB     <- "7280"
+
+# Append the SGB number to tip labels that would otherwise be ambiguous.
+LABEL_DISAMBIGUATE <- TRUE
+
+# ---- FIGURE SIZE AND TYPE (JCI: 9-18 cm wide, <=17.25 cm tall, 6-8 pt) --
+FIG_WIDTH_CM  <- 18
+PER_TIP_CM    <- 0.40      # vertical space per tip; drives total height
+CHROME_CM     <- 2.2       # axis + legend + title allowance
+MAX_HEIGHT_CM <- 17.25
+
+PT_TIP    <- 7             # tip labels
+PT_LEGEND <- 7             # legend text
+PT_LTITLE <- 8             # legend titles
+PT_AXIS   <- 6             # branch-length axis
+PT_TITLE  <- 8             # plot title
+BASE_FAMILY <- "Helvetica"
+
+# How to convey branch lengths:
+#   "scalebar"  - short calibrated bar, standard for a phylogeny (recommended)
+#   "axis"      - full continuous x axis (previous behaviour)
+#   "cladogram" - no branch lengths at all; topology only, no units to justify
+BRANCH_SCALE <- "scalebar"
+SCALE_LABEL  <- "Substitutions per site"   # confirm against ChocoPhlAn docs
+
+SHOW_TITLE <- FALSE        # JCI puts titles in the legend, not the artwork
+PLOT_TITLE <- "Phylogeny of putative enterodiol-metabolizing bacteria"
+
+# ---- COLORS ------------------------------------------------------------
+# Sampled from the Figure 5E volcano legend so the tree matches the panel it
+# is derived from. See note in the chunk 'colour_check' below.
+COL_POS <- "#599F5C"   # positive MaAsLin coefficient  (Figure 5E green)
+COL_NEG <- "#FF625B"   # negative MaAsLin coefficient  (Figure 5B/5E red)
+COL_REF <- "#3D3D3D"   # known metabolizer reference
+COL_NS  <- "#BFBFBF"   # included by name but below threshold
+
+SHAPE_SIG <- 16        # filled circle
+SHAPE_REF <- 18        # filled diamond
+SHAPE_NS  <- 1         # open circle
+```
+
+# Build the MetaPhlAn -> SGB mapping
+
+```{r mapping}
+mpa <- read_tsv(metaphlan_path, comment = "#", show_col_types = FALSE)
+
+sgb_map <- mpa %>%
+  filter(str_detect(clade_name, "t__SGB")) %>%
+  distinct(clade_name) %>%
+  mutate(
+    SGB     = str_extract(clade_name, "SGB[0-9]+"),
+    SGB_num = str_remove(SGB, "SGB"),
+    # NOTE: delimiter is "|", not ";". The original script used [^;]+ here,
+    # which swallowed the trailing |t__SGBxxxx and made the species field
+    # unusable as a tip label.
+    species = str_remove(str_extract(clade_name, "s__[^|]+"), "s__"),
+    genus   = str_remove(str_extract(clade_name, "g__[^|]+"), "g__"),
+    order   = str_remove(str_extract(clade_name, "o__[^|]+"), "o__"),
+    phylum  = str_remove(str_extract(clade_name, "p__[^|]+"), "p__")
+  )
+
+write_tsv(sgb_map, mapping_path)
+```
+
+# Select taxa
+
+```{r select}
+mapping <- read.delim(mapping_path, stringsAsFactors = FALSE) %>%
+  rename(GTDB_Taxonomy = clade_name) %>%
+  mutate(SGB_num = as.character(SGB_num))
+
+maaslin <- read.delim(maaslin_res_path, stringsAsFactors = FALSE)
+stopifnot(Q_COLUMN %in% names(maaslin))
+
+sig_data <- maaslin %>%
+  filter(model == MODEL_FILTER) %>%
+  mutate(
+    qv      = .data[[Q_COLUMN]],
+    SGB_num = str_remove(str_remove(feature, "SGB"), "_.*")
+  ) %>%
+  filter(qv < Q_THRESHOLD) %>%
+  group_by(SGB_num) %>% slice_min(qv, n = 1, with_ties = FALSE) %>% ungroup() %>%
+  mutate(Direction = ifelse(coef > 0, "Significant positive", "Significant negative"))
+
+forced_num <- union(
+  mapping %>% filter(species %in% ALWAYS_INCLUDE) %>% pull(SGB_num),
+  ALWAYS_INCLUDE_SGB
+)
+
+missing_sgb <- setdiff(ALWAYS_INCLUDE_SGB, mapping$SGB_num)
+if (length(missing_sgb))
+  warning("SGB(s) absent from the mapping file: ", paste(missing_sgb, collapse = ", "),
+          " - they are in the reference tree but were not detected in your MetaPhlAn ",
+          "output, so they carry no taxonomy. See the 'rescue' chunk below.")
+
+all_meta <- mapping %>%
+  filter(SGB_num %in% sig_data$SGB_num | SGB_num %in% forced_num) %>%
+  left_join(sig_data %>% select(SGB_num, Direction, coef, qv), by = "SGB_num") %>%
+  mutate(
+    label_sgb     = SGB_num,
+    is_reference  = species %in% REFERENCE_SPECIES | label_sgb %in% REFERENCE_SGB,
+    Status = case_when(
+      is_reference          ~ "Known metabolizer",
+      !is.na(Direction)     ~ Direction,
+      TRUE                  ~ "Included, below threshold"
+    ),
+    abs_coef      = abs(coef),
+    display_label = str_replace_all(species, "_", " ")
+  ) %>%
+  rename(label = SGB_num) %>%
+  select(label, species, display_label, Status, Direction, coef, qv,
+         abs_coef, is_reference, phylum, order)
+```
+
+```{r rescue}
+# An SGB can sit in the MetaPhlAn reference phylogeny yet be absent from your
+# own MetaPhlAn output (not detected in any sample), in which case it has no
+# row in the mapping file and silently disappears from the tree. Re-add any
+# such forced SGB with a hand-supplied name.
+RESCUE <- tribble(
+  ~SGB_num, ~species,                      ~phylum,      ~order,
+  "7280",   "Lactonifactor_longoviformis", "Firmicutes", "Lachnospirales"
+)
+
+for (i in seq_len(nrow(RESCUE))) {
+  r <- RESCUE[i, ]
+  if (!(r$SGB_num %in% all_meta$label) && r$SGB_num %in% ALWAYS_INCLUDE_SGB) {
+    all_meta <- bind_rows(all_meta, tibble(
+      label = r$SGB_num, species = r$species,
+      display_label = str_replace_all(r$species, "_", " "),
+      Status = "Known metabolizer", Direction = NA_character_,
+      coef = NA_real_, qv = NA_real_, abs_coef = NA_real_,
+      is_reference = TRUE, phylum = r$phylum, order = r$order))
+    message("Rescued SGB", r$SGB_num, " (", r$species, ") into the tree.")
+  }
+}
+```
+
+```{r diagnostics}
+cat("Model:", MODEL_FILTER, " Threshold:", Q_COLUMN, "<", Q_THRESHOLD, "\n")
+cat("Significant SGBs:", nrow(sig_data),
+    " <- this must equal the number of coloured points in Figure 5E\n")
+cat("Tips retained (incl. reference):", nrow(all_meta), "\n\n")
+cat("Requested species:\n")
+for (s in ALWAYS_INCLUDE) {
+  row <- all_meta %>% filter(species == s)
+  if (nrow(row) == 0) {
+    cat("  !! ", s, " NOT FOUND in the mapping file - check spelling/database release\n", sep = "")
+  } else {
+    cat("  ", s, "  status=", row$Status,
+        "  q=", ifelse(is.na(row$qv), "n/a", signif(row$qv, 3)),
+        "  coef=", ifelse(is.na(row$coef), "n/a", signif(row$coef, 3)), "\n", sep = "")
+  }
+}
+est_h <- nrow(all_meta) * PER_TIP_CM + CHROME_CM
+cat("\nEstimated height:", round(est_h, 1), "cm (JCI max", MAX_HEIGHT_CM, "cm)\n")
+if (est_h > MAX_HEIGHT_CM)
+  cat("  !! Too tall at", PT_TIP, "pt. Tighten Q_THRESHOLD or move to a landscape/two-column layout.\n")
+```
+
+# Prune, root, and check monophyly
+
+```{r tree}
+full_tree <- read.tree(tree_path)
+tips_keep <- intersect(full_tree$tip.label, all_meta$label)
+if (length(tips_keep) < nrow(all_meta))
+  warning(nrow(all_meta) - length(tips_keep), " selected SGB(s) absent from the reference tree.")
+
+pruned_tree <- keep.tip(full_tree, tips_keep)
+rooted_tree <- midpoint.root(pruned_tree)
+
+all_meta <- all_meta %>% filter(label %in% rooted_tree$tip.label)
+
+# Highlight bands are drawn at each phylum's MRCA. If a phylum is not
+# monophyletic in the pruned tree the band will also cover unrelated tips,
+# so check before trusting the shading.
+phylum_groups <- all_meta %>%
+  filter(!is.na(phylum)) %>% group_by(phylum) %>%
+  filter(n() > 1) %>%
+  summarize(node = getMRCA(rooted_tree, label),
+            n_in = n(), .groups = "drop") %>%
+  rowwise() %>%
+  mutate(n_desc = length(ape::extract.clade(rooted_tree, node)$tip.label),
+         monophyletic = n_desc == n_in) %>%
+  ungroup()
+
+print(phylum_groups)
+if (any(!phylum_groups$monophyletic))
+  warning("Non-monophyletic phylum band(s): ",
+          paste(phylum_groups$phylum[!phylum_groups$monophyletic], collapse = ", "),
+          ". Shading will span unrelated tips.")
+```
+
+# Plot
+
+```{r plot}
+pt <- function(x) x / .pt   # ggplot geom text sizes are mm; this converts pt
+
+n_tips   <- nrow(all_meta)
+fig_h_cm <- min(max(6, n_tips * PER_TIP_CM + CHROME_CM), MAX_HEIGHT_CM)
+
+# Leave room on the right for aligned tip labels, but no more than needed.
+max_chars <- max(nchar(all_meta$display_label), na.rm = TRUE)
+gt_args <- list(tr = rooted_tree, layout = "rectangular", size = 0.35)
+if (BRANCH_SCALE == "cladogram") gt_args$branch.length <- "none"
+p_base <- do.call(ggtree, gt_args)
+
+# Taken from the built layout, so this is correct for a cladogram as well.
+tree_depth <- max(p_base$data$x, na.rm = TRUE)
+x_limit    <- tree_depth * (1 + max_chars * 0.022)
+axis_brk   <- pretty(c(0, tree_depth), n = 4)
+axis_brk   <- axis_brk[axis_brk <= tree_depth]
+bar_width  <- signif(tree_depth / 5, 1)
+
+# Reference and below-threshold tips carry no coefficient; plot them at the
+# smallest size and rely on their distinct shape to set them apart.
+if (LABEL_DISAMBIGUATE) {
+  all_meta <- all_meta %>%
+    group_by(display_label) %>% mutate(.dup = n() > 1) %>% ungroup() %>%
+    mutate(display_label = ifelse(.dup, paste0(display_label, " SGB", label),
+                                  display_label)) %>%
+    select(-.dup)
+}
+
+min_coef <- suppressWarnings(min(all_meta$abs_coef, na.rm = TRUE))
+if (!is.finite(min_coef)) min_coef <- 1
+all_meta <- all_meta %>% mutate(point_size = ifelse(is.na(abs_coef), min_coef, abs_coef))
+
+status_cols <- c("Significant positive"      = COL_POS,
+                 "Significant negative"      = COL_NEG,
+                 "Known metabolizer"         = COL_REF,
+                 "Included, below threshold" = COL_NS)
+
+status_shapes <- c("Significant positive"      = SHAPE_SIG,
+                   "Significant negative"      = SHAPE_SIG,
+                   "Known metabolizer"         = SHAPE_REF,
+                   "Included, below threshold" = SHAPE_NS)
+
+p <- p_base %<+% all_meta +
+
+  geom_hilight(data = phylum_groups, aes(node = node, fill = phylum),
+               alpha = 0.16, extendto = x_limit * 0.80) +
+
+  geom_tippoint(aes(colour = Status, shape = Status, size = point_size),
+                alpha = 0.9, stroke = 0.5) +
+
+  geom_tiplab(aes(label = display_label, colour = Status),
+              size = pt(PT_TIP), fontface = 3, family = BASE_FAMILY,
+              offset = x_limit * 0.012, align = TRUE,
+              linetype = "dotted", linesize = 0.15) +
+
+  scale_colour_manual(name = "Status", values = status_cols,
+                      breaks = names(status_cols), drop = TRUE) +
+  scale_shape_manual(name = "Status", values = status_shapes,
+                     breaks = names(status_cols), drop = TRUE) +
+  scale_fill_viridis_d(name = "Phylum", alpha = 0.25) +   # was mislabelled "Order"
+  scale_size_continuous(name = "Coefficient\nmagnitude", range = c(1.3, 3.4)) +
+
+  guides(
+    colour = guide_legend(order = 1, override.aes = list(size = 2.4)),
+    shape  = guide_legend(order = 1),
+    fill   = guide_legend(order = 2, override.aes = list(alpha = 0.6)),
+    size   = guide_legend(order = 3)
+  ) +
+
+  scale_x_continuous(limits = c(0, x_limit), breaks = axis_brk,
+                     expand = expansion(mult = c(0.01, 0))) +
+  (if (BRANCH_SCALE == "axis") theme_tree2() else theme_tree()) +
+  theme(
+    text             = element_text(family = BASE_FAMILY, colour = "black"),
+    axis.text.x      = element_text(size = PT_AXIS),
+    axis.title.x     = element_text(size = PT_AXIS),
+    legend.position  = "right",
+    legend.text      = element_text(size = PT_LEGEND),
+    legend.title     = element_text(size = PT_LTITLE, face = "bold"),
+    legend.key.height = unit(PT_LEGEND + 2, "pt"),
+    legend.key.width  = unit(PT_LEGEND + 2, "pt"),
+    legend.spacing.y = unit(2, "pt"),
+    legend.margin    = margin(0, 0, 0, 0),
+    legend.box.spacing = unit(3, "pt"),      # gap between tree and legend
+    legend.box.margin  = margin(0, 0, 0, 0),
+    plot.title       = element_text(size = PT_TITLE, face = "bold", hjust = 0),
+    plot.margin      = margin(4, 4, 4, 4)
+  ) +
+  NULL
+
+if (BRANCH_SCALE == "axis") {
+  p <- p + labs(x = SCALE_LABEL)
+} else {
+  # no axis: strip the x-axis furniture theme_tree() may leave behind
+  p <- p + theme(axis.text.x  = element_blank(),
+                 axis.title.x = element_blank(),
+                 axis.ticks.x = element_blank(),
+                 axis.line.x  = element_blank())
+  if (BRANCH_SCALE == "scalebar")
+    p <- p + geom_treescale(x = 0, y = -0.6, width = bar_width,
+                            fontsize = PT_AXIS / .pt, linesize = 0.4,
+                            family = BASE_FAMILY, offset = 0.25)
+}
+
+if (SHOW_TITLE) p <- p + ggtitle(PLOT_TITLE)
+if (BRANCH_SCALE == "cladogram")
+  message("Cladogram: branch lengths are not drawn. Say so in the legend, ",
+          "and do not describe tips as more or less closely related by distance.")
+
+print(p)
+```
+
+# Export
+
+```{r export}
+ggsave(paste0(fig_stem, ".pdf"), p,
+       width = FIG_WIDTH_CM, height = fig_h_cm, units = "cm",
+       device = cairo_pdf, bg = "white", limitsize = FALSE)
+
+ggsave(paste0(fig_stem, ".tiff"), p,
+       width = FIG_WIDTH_CM, height = fig_h_cm, units = "cm", dpi = 600,
+       compression = "lzw", bg = "white", limitsize = FALSE)
+
+cat("Wrote", paste0(fig_stem, c(".pdf", ".tiff")), "\n")
+cat("Final size:", FIG_WIDTH_CM, "x", round(fig_h_cm, 2), "cm\n")
+```
+
+# Supporting Data Values and reproducibility files
+
+```{r supporting_values}
+# One row per tip: everything in the figure that came from this analysis.
+# Branch lengths are NOT included - they are inherited unchanged from the
+# MetaPhlAn 4 reference phylogeny, which is cited by release, not reproduced.
+sdv <- all_meta %>%
+  transmute(
+    SGB                      = paste0("SGB", label),
+    Species                  = str_replace_all(species, "_", " "),
+    Phylum                   = phylum,
+    Order                    = order,
+    Status                   = Status,
+    `MaAsLin3 coefficient`   = coef,
+    `Coefficient magnitude`  = abs_coef,
+    `q value (individual)`   = qv,
+    Model                    = MODEL_FILTER,
+    `Reference organism`     = ifelse(is_reference, "yes", "no")
+  ) %>%
+  arrange(Status, desc(`Coefficient magnitude`))
+
+write.csv(sdv, paste0(table_stem, "_SupportingDataValues.csv"), row.names = FALSE)
+print(sdv, n = Inf)
+
+# The pruned, midpoint-rooted tree exactly as plotted. Deposit this with the
+# code; it makes the panel reproducible without redistributing the reference.
+ape::write.tree(rooted_tree, paste0(table_stem, "_tree.nwk"))
+
+# Patristic distance for the sister-taxon claim, if you want it in the legend.
+pair <- all_meta$label[all_meta$species %in%
+          c("Lactonifactor_longoviformis", "Lacrimispora_celerecrescens")]
+if (length(pair) == 2) {
+  d <- cophenetic.phylo(rooted_tree)[pair[1], pair[2]]
+  cat("\nPatristic distance L. celerecrescens <-> L. longoviformis:",
+      signif(d, 3), "\n")
+  cat("Sister taxa (share an immediate parent):",
+      ape::is.monophyletic(rooted_tree, pair), "\n")
+}
+```
+
+```{r colour_check}
+# The two volcano panels in Figure 5 do not use the same positive colour:
+#   Fig 5B  positive #5965FF (blue)   negative #FF625B (red)
+#   Fig 5E  positive #599F5C (green)  negative #FF625B (red)
+# This tree is derived from the same regression as 5E, so it follows 5E.
+# If the volcanoes are harmonised to blue/red, set COL_POS <- "#5965FF".
+```
+
+```{r session}
+sessionInfo()
+```
